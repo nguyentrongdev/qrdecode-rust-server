@@ -1,6 +1,8 @@
 services:
   qrdecode-server:
-    image: qrdecode-server
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: qrdecode-server
     ports:
       - "3000:3000"
