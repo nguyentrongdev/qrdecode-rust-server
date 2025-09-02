@@ -1,0 +1,50 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Docker
+.env
+
+# Build artifacts
+*.o
+*.so
+*.dll
+*.exe
+
+# Test files
+test_*.png
+test_*.jpg
+test_*.jpeg
+test_*.gif
+test_*.bmp
+test_*.webp
+test_*.txt
+
+# Temporary files
+*.tmp
+*.temp
+.cache/
+
+# Runtime
+*.pid
