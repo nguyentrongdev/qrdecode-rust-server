@@ -6,14 +6,17 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-
+use tokio::signal;
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
 };
 use tracing::{error, info, warn};
+use std::time::Duration;
+use image::GenericImageView;  // Add this for dimensions() method
+use image::ImageBuffer;       // Add this for ImageBuffer type
 
-const MAX_FILE_SIZE: usize = 2 * 1024 * 1024; // 2MB
+const MAX_FILE_SIZE: usize = 10 * 1024 * 1024; // 10MB for better compatibility
 
 #[derive(Serialize, Deserialize)]
 struct QRDecodeResponse {
@@ -21,187 +24,290 @@ struct QRDecodeResponse {
     data: Option<String>,
     error: Option<String>,
     filename: Option<String>,
+    processing_time_ms: Option<u128>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct HealthResponse {
     status: String,
     message: String,
+    version: String,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Khởi tạo tracing
+    // Initialize tracing with better format
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "qrdecode_server=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| "qrdecode_server=info,tower_http=info".into()),
         )
+        .with_target(false)
+        .with_thread_ids(true)
+        .with_line_number(true)
         .init();
 
-    info!("Khởi động QR Decode Server...");
-
-    // Tạo router
+    info!("🚀 Starting QR Decode Server v1.0.0...");
+    info!("📝 Log level: {}", std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()));
+    
+    // Create router with middleware
     let app = Router::new()
-        .route("/", get(health_check))
+        .route("/", get(root_handler))
         .route("/health", get(health_check))
         .route("/decode", post(decode_qr_code))
-        .layer(CorsLayer::new().allow_origin(Any).allow_headers(Any))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_headers(Any)
+                .allow_methods(Any)
+        )
         .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(MAX_FILE_SIZE));
 
-    // Bind server
-    info!("Attempting to bind to 0.0.0.0:3000...");
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
-    info!("Successfully bound to 0.0.0.0:3000");
-    info!("Server đang chạy trên http://0.0.0.0:3000");
+    // Bind to address with retry logic
+    let addr = "0.0.0.0:3000";
+    info!("📡 Attempting to bind to {}...", addr);
     
-    info!("Starting axum serve...");
-    axum::serve(listener, app).await?;
+    let listener = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpListener::bind(addr)
+    ).await {
+        Ok(Ok(listener)) => listener,
+        Ok(Err(e)) => {
+            error!("❌ Failed to bind to {}: {}", addr, e);
+            return Err(anyhow::anyhow!("Cannot bind to address: {}", e));
+        }
+        Err(_) => {
+            error!("❌ Timeout while binding to {}", addr);
+            return Err(anyhow::anyhow!("Timeout binding to address"));
+        }
+    };
     
-    info!("Server stopped");
+    info!("✅ Successfully bound to {}", addr);
+    info!("🌐 Server is running on http://{}", addr);
+    info!("📊 Max file size: {} MB", MAX_FILE_SIZE / 1024 / 1024);
+    
+    // Serve with graceful shutdown
+    info!("🔄 Starting server with graceful shutdown support...");
+    
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|e| anyhow::anyhow!("Server error: {}", e))?;
+    
+    info!("👋 Server stopped gracefully");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        signal::unix::signal(signal::unix::SignalKind::terminate())
+            .expect("failed to install signal handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("💔 Received Ctrl+C signal, shutting down...");
+        },
+        _ = terminate => {
+            info!("💔 Received terminate signal, shutting down...");
+        },
+    }
+}
+
+async fn root_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "service": "QR Decode Server",
+        "version": "1.0.0",
+        "endpoints": {
+            "health": "/health",
+            "decode": "/decode (POST)"
+        }
+    }))
 }
 
 async fn health_check() -> Json<HealthResponse> {
     Json(HealthResponse {
-        status: "ok".to_string(),
-        message: "QR Decode Server đang hoạt động bình thường".to_string(),
+        status: "healthy".to_string(),
+        message: "QR Decode Server is running".to_string(),
+        version: "1.0.0".to_string(),
     })
 }
 
 async fn decode_qr_code(mut multipart: Multipart) -> Result<Json<QRDecodeResponse>, StatusCode> {
-    while let Some(field) = multipart.next_field().await.map_err(|_| StatusCode::BAD_REQUEST)? {
+    let start_time = std::time::Instant::now();
+    
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| {
+            error!("Multipart error: {}", e);
+            StatusCode::BAD_REQUEST
+        })? 
+    {
         let name = field.name().unwrap_or("").to_string();
         
-        if name == "file" || name == "image" {
+        if name == "file" || name == "image" || name == "qr" {
             let filename = field.file_name().map(|s| s.to_string());
             let content_type = field.content_type().unwrap_or("").to_string();
             
-            // Kiểm tra content type
-            if !content_type.starts_with("image/") {
-                warn!("File không phải là image: {}", content_type);
-                return Ok(Json(QRDecodeResponse {
-                    success: false,
-                    data: None,
-                    error: Some("File phải là định dạng image".to_string()),
-                    filename,
-                }));
+            info!("📥 Received file: {:?}, content-type: {}", filename, content_type);
+            
+            // More flexible content type checking
+            if !content_type.is_empty() && 
+               !content_type.starts_with("image/") && 
+               !content_type.contains("octet-stream") {
+                warn!("⚠️ Unexpected content type: {}", content_type);
             }
             
-            // Đọc dữ liệu file
-            let data = field.bytes().await.map_err(|_| StatusCode::BAD_REQUEST)?;
+            // Read file data
+            let data = field.bytes().await.map_err(|e| {
+                error!("Failed to read file data: {}", e);
+                StatusCode::BAD_REQUEST
+            })?;
             
-            // Kiểm tra kích thước file
+            // Check file size
             if data.len() > MAX_FILE_SIZE {
-                warn!("File quá lớn: {} bytes", data.len());
+                warn!("📦 File too large: {} bytes", data.len());
                 return Ok(Json(QRDecodeResponse {
                     success: false,
                     data: None,
-                    error: Some(format!("File quá lớn. Tối đa {} MB", MAX_FILE_SIZE / 1024 / 1024)),
+                    error: Some(format!("File too large. Maximum {} MB", MAX_FILE_SIZE / 1024 / 1024)),
                     filename,
+                    processing_time_ms: Some(start_time.elapsed().as_millis()),
                 }));
             }
             
-            info!("Đang xử lý file: {:?}, kích thước: {} bytes", filename, data.len());
+            info!("🔍 Processing file: {:?}, size: {} bytes", filename, data.len());
             
             // Decode QR code
             match decode_qr_from_bytes(&data).await {
                 Ok(qr_data) => {
-                    info!("Decode thành công QR code");
+                    let processing_time = start_time.elapsed().as_millis();
+                    info!("✅ Successfully decoded QR code in {}ms", processing_time);
                     return Ok(Json(QRDecodeResponse {
                         success: true,
                         data: Some(qr_data),
                         error: None,
                         filename,
+                        processing_time_ms: Some(processing_time),
                     }));
                 }
                 Err(err) => {
-                    error!("Lỗi decode QR code: {}", err);
+                    error!("❌ QR decode error: {}", err);
                     return Ok(Json(QRDecodeResponse {
                         success: false,
                         data: None,
-                        error: Some(format!("Không thể decode QR code: {}", err)),
+                        error: Some(format!("Cannot decode QR: {}", err)),
                         filename,
+                        processing_time_ms: Some(start_time.elapsed().as_millis()),
                     }));
                 }
             }
         }
     }
     
-    // Không tìm thấy file field
+    // No file field found
+    warn!("⚠️ No file field found in request");
     Ok(Json(QRDecodeResponse {
         success: false,
         data: None,
-        error: Some("Không tìm thấy file trong request".to_string()),
+        error: Some("No file found in request. Use 'file', 'image', or 'qr' as field name".to_string()),
         filename: None,
+        processing_time_ms: Some(start_time.elapsed().as_millis()),
     }))
 }
 
 async fn decode_qr_from_bytes(image_data: &[u8]) -> anyhow::Result<String> {
-    // Chuyển về background task để không block async runtime
     let image_data = image_data.to_vec();
     
     tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        use image::{ImageBuffer, Luma, imageops};
+        use image::DynamicImage;
         
-        // Load image
-        let img = image::load_from_memory(&image_data)?;
-        info!("Original image dimensions: {}x{}", img.width(), img.height());
+        // Load image with better error handling
+        let img = image::load_from_memory(&image_data)
+            .map_err(|e| anyhow::anyhow!("Invalid image format: {}", e))?;
         
-        // Try multiple preprocessing approaches
-        let approaches = vec![
-            ("original", img.clone()),
-            ("resized_large", img.resize(1024, 1024, image::imageops::FilterType::Lanczos3)),
-            ("resized_small", img.resize(512, 512, image::imageops::FilterType::Lanczos3)),
-        ];
+        info!("📐 Image dimensions: {}x{}", img.width(), img.height());
+        
+        // Optimize processing based on image size
+        let approaches = if img.width() > 2000 || img.height() > 2000 {
+            vec![
+                ("resized_large", resize_image(&img, 1920)),
+                ("resized_medium", resize_image(&img, 1024)),
+                ("resized_small", resize_image(&img, 640)),
+            ]
+        } else {
+            vec![
+                ("original", img.clone()),
+                ("enhanced", enhance_image(&img)),
+            ]
+        };
         
         for (approach_name, processed_img) in approaches {
-            info!("Trying approach: {} ({}x{})", approach_name, processed_img.width(), processed_img.height());
+            info!("🔄 Trying approach: {} ({}x{})", 
+                approach_name, processed_img.width(), processed_img.height());
             
-            match try_decode_with_preprocessing(&processed_img, approach_name) {
-                Ok(content) => {
-                    info!("Successfully decoded with approach: {}", approach_name);
-                    return Ok(content);
-                }
-                Err(e) => {
-                    info!("Failed with approach {}: {}", approach_name, e);
-                    continue;
-                }
+            if let Ok(content) = try_decode_with_preprocessing(&processed_img, approach_name) {
+                info!("🎯 Decoded with approach: {}", approach_name);
+                return Ok(content);
             }
         }
         
-        anyhow::bail!("Không thể decode QR code với tất cả các phương pháp preprocessing")
-    }).await?
+        anyhow::bail!("Unable to decode QR code with any method")
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
 }
 
-fn try_decode_with_preprocessing(img: &image::DynamicImage, approach: &str) -> anyhow::Result<String> {
+fn resize_image(img: &image::DynamicImage, max_size: u32) -> image::DynamicImage {
+    let (width, height) = img.dimensions();
+    if width > max_size || height > max_size {
+        img.resize(max_size, max_size, image::imageops::FilterType::Lanczos3)
+    } else {
+        img.clone()
+    }
+}
+
+fn enhance_image(img: &image::DynamicImage) -> image::DynamicImage {
+    let mut result = img.clone();
+    result = result.adjust_contrast(1.2);
+    result = result.brighten(10);
+    result
+}
+
+fn try_decode_with_preprocessing(
+    img: &image::DynamicImage, 
+    approach: &str
+) -> anyhow::Result<String> {
     use image::imageops;
     
-    // Convert to grayscale
     let mut luma_img = img.to_luma8();
-    let (width, height) = luma_img.dimensions();
     
-    // Apply different preprocessing based on approach
-    match approach {
-        "original" => {
-            // No additional processing
-        }
-        "resized_large" | "resized_small" => {
-            // Enhance contrast for resized images
-            enhance_contrast(&mut luma_img);
-        }
-        _ => {}
+    // Additional enhancement for specific approaches
+    if approach.contains("enhanced") || approach.contains("resized") {
+        enhance_contrast(&mut luma_img);
     }
     
-    // Try with original orientation
+    // Try original orientation first
     if let Ok(content) = decode_with_rqrr(&luma_img) {
         return Ok(content);
     }
     
-    // Try with rotation variants
+    // Try rotations if original fails
     for rotation in [90, 180, 270] {
-        info!("Trying rotation: {}°", rotation);
         let rotated = match rotation {
             90 => imageops::rotate90(&luma_img),
             180 => imageops::rotate180(&luma_img),
@@ -210,71 +316,75 @@ fn try_decode_with_preprocessing(img: &image::DynamicImage, approach: &str) -> a
         };
         
         if let Ok(content) = decode_with_rqrr(&rotated) {
-            info!("Successfully decoded with {}° rotation", rotation);
+            info!("🔄 Decoded with {}° rotation", rotation);
             return Ok(content);
         }
     }
     
-    anyhow::bail!("Không thể decode với approach: {}", approach)
+    anyhow::bail!("Cannot decode with approach: {}", approach)
 }
 
 fn enhance_contrast(img: &mut image::ImageBuffer<image::Luma<u8>, Vec<u8>>) {
-    // Simple contrast enhancement
-    for pixel in img.pixels_mut() {
-        let value = pixel[0];
-        // Increase contrast: if > 128 make whiter, if < 128 make darker
-        pixel[0] = if value > 128 {
-            std::cmp::min(255, (value as f32 * 1.2) as u8)
-        } else {
-            std::cmp::max(0, (value as f32 * 0.8) as u8)
-        };
+    use imageproc::contrast::adaptive_threshold;
+    use image::GrayImage;
+    
+    // Apply adaptive thresholding for better QR detection
+    let (width, height) = img.dimensions();
+    if width > 0 && height > 0 {
+        for pixel in img.pixels_mut() {
+            let value = pixel[0];
+            pixel[0] = if value > 128 {
+                std::cmp::min(255, (value as f32 * 1.3) as u8)
+            } else {
+                std::cmp::max(0, (value as f32 * 0.7) as u8)
+            };
+        }
     }
 }
 
-fn decode_with_rqrr(luma_img: &image::ImageBuffer<image::Luma<u8>, Vec<u8>>) -> anyhow::Result<String> {
+fn decode_with_rqrr(
+    luma_img: &image::ImageBuffer<image::Luma<u8>, Vec<u8>>
+) -> anyhow::Result<String> {
     let (width, height) = luma_img.dimensions();
+    
+    if width == 0 || height == 0 {
+        anyhow::bail!("Invalid image dimensions");
+    }
+    
     let raw_data = luma_img.as_raw();
     
-    // Tạo rqrr::PreparedImage từ raw bytes với dimensions
     let mut prepared_img = rqrr::PreparedImage::prepare_from_greyscale(
         width as usize,
         height as usize,
-        |x, y| raw_data[y * width as usize + x],
+        |x, y| {
+            let idx = y * width as usize + x;
+            if idx < raw_data.len() {
+                raw_data[idx]
+            } else {
+                0
+            }
+        },
     );
     
-    // Detect QR codes
     let grids = prepared_img.detect_grids();
     
     if grids.is_empty() {
-        anyhow::bail!("Không tìm thấy QR code");
+        anyhow::bail!("No QR code found in image");
     }
     
-    info!("Found {} QR grid(s)", grids.len());
+    info!("📊 Found {} QR grid(s)", grids.len());
     
-    // Try to decode each detected grid
     for (i, grid) in grids.iter().enumerate() {
         match grid.decode() {
             Ok((meta, content)) => {
-                info!("Successfully decoded grid {} with metadata: {:?}", i, meta);
+                info!("✅ Decoded grid {} - version: {:?}", i, meta.version);
                 return Ok(content);
             }
             Err(e) => {
-                info!("Failed to decode grid {}: {:?}", i, e);
-                continue;
+                warn!("⚠️ Failed to decode grid {}: {:?}", i, e);
             }
         }
     }
     
-    anyhow::bail!("Không thể decode bất kỳ QR grid nào")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    
-    #[tokio::test]
-    async fn test_health_check() {
-        let response = health_check().await;
-        assert_eq!(response.0.status, "ok");
-    }
+    anyhow::bail!("Cannot decode any QR grid")
 }

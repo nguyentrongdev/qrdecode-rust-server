@@ -1,11 +1,17 @@
+# .dockerignore
 target/
-Dockerfile*
-docker-compose*
+Dockerfile
 .dockerignore
-.git
+.git/
 .gitignore
-README.md
+*.md
 .env
 .vscode/
-*.log
-node_modules/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+tests/
+benches/
+examples/

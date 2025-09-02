@@ -4,26 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
 axum = { version = "0.7", features = ["multipart"] }
-axum-macros = "0.4"
-tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "fs", "limit"] }
+tokio = { version = "1.0", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors", "limit"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-image = "0.24"
-rqrr = "0.7"
-base64 = "0.21"
 anyhow = "1.0"
-bytes = "1.0"
-mime = "0.3"
-uuid = { version = "1.0", features = ["v4"] }
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
+image = "0.24"
+imageproc = "0.23"
+rqrr = "0.7"
