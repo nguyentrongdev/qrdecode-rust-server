@@ -1,8 +1,6 @@
-version: '3.8'
-
 services:
   qrdecode-server:
-    build: .
+    image: qrdecode-server
     container_name: qrdecode-server
     ports:
       - "3000:3000"
